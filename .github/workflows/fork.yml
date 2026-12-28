@@ -1,0 +1,74 @@
+name: fork-check
+on:
+  push:
+    branches: ["ci-only/**"]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+env:
+  SRC: pandas/core/groupby/groupby.py
+  TESTS: pandas/tests/groupby/methods/test_groupby_shift_diff.py
+jobs:
+  tests:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {environment: py314, future: default}
+          - {environment: py314, future: upcoming}
+          - {environment: no-pyarrow, future: default}
+          - {environment: minimum-versions, future: default}
+    name: ${{ matrix.environment }} ${{ matrix.future }}
+    env:
+      PANDAS_FUTURE: ${{ matrix.future }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {fetch-depth: 4, persist-credentials: false}
+      - uses: ./.github/actions/setup-pixi
+        with: {environment: "${{ matrix.environment }}"}
+      - run: git tag v3.2.0.dev0 $(cat ci_fork/base.txt)
+      - run: pixi run --environment ${{ matrix.environment }} build-pandas
+      - name: New tests on main's code (these should fail)
+        run: |
+          BASE=$(cat ci_fork/base.txt)
+          cp $SRC /tmp/fixed.py
+          git show $BASE:$SRC > $SRC
+          rc=0; pixi run --environment ${{ matrix.environment }} python -m pytest $TESTS -q --tb=line -rfE || rc=$?
+          echo "pytest exit code $rc (1 = tests ran and some failed)"; [ $rc = 1 ]
+          if [ "${{ matrix.environment }}" = py314 ]; then pixi run --environment ${{ matrix.environment }} python ci_fork/probe.py dump /tmp/old.pkl; fi
+          cp /tmp/fixed.py $SRC
+      - name: Same tests with the fix
+        run: pixi run --environment ${{ matrix.environment }} python -m pytest $TESTS -q -rfEs
+      - name: Old and new results compared
+        if: matrix.environment == 'py314'
+        run: |
+          pixi run --environment ${{ matrix.environment }} python ci_fork/probe.py dump /tmp/new.pkl
+          pixi run --environment ${{ matrix.environment }} python ci_fork/probe.py compare /tmp/old.pkl /tmp/new.pkl
+      - name: Groupby and diff tests
+        run: >
+          pixi run --environment ${{ matrix.environment }} ci-test-pandas "not slow and not network and not db" auto
+          "pandas/tests/groupby" ${{ matrix.future }}
+      - name: Ungrouped diff tests
+        run: pixi run --environment ${{ matrix.environment }} python -m pytest pandas/tests/series/methods/test_diff.py pandas/tests/frame/methods/test_diff.py -q
+  checks:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {fetch-depth: 4, persist-credentials: false}
+      - uses: ./.github/actions/setup-pixi
+        with: {environment: typing}
+      - run: git tag v3.2.0.dev0 $(cat ci_fork/base.txt)
+      - run: pixi run --environment typing build-pandas
+      - name: pre-commit on the changed files
+        run: pixi run --environment typing pre-commit run --show-diff-on-failure --files $SRC $TESTS doc/source/whatsnew/v3.2.0.rst
+      - name: Type checkers
+        if: always()
+        run: pixi run --environment typing pre-commit run --hook-stage manual --files $SRC $TESTS
+      - name: Doctests of the changed method
+        if: always()
+        run: PANDAS_FUTURE_PYTHON_SCALARS=1 pixi run --environment typing python -m pytest --doctest-modules $SRC -q -k "diff or shift"
