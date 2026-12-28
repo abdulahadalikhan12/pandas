@@ -1,6 +1,8 @@
 import numpy as np
 import pytest
 
+import pandas.util._test_decorators as td
+
 import pandas as pd
 import pandas._testing as tm
 
@@ -125,6 +127,54 @@ def test_group_diff_bool():
     result = df.groupby("a")["b"].diff()
     expected = pd.Series([np.nan, np.nan, np.nan, False, False], name="b")
     tm.assert_series_equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    ["bool", "boolean", pytest.param("bool[pyarrow]", marks=td.skip_if_no("pyarrow"))],
+)
+@pytest.mark.parametrize("periods", [-1, 0, 1, 2])
+def test_group_diff_bool_matches_ungrouped(dtype, periods, frame_or_series):
+    # GH#73330
+    values = [True, False, False, True, False, False]
+    if dtype != "bool":
+        values[3] = None
+    obj = frame_or_series(values, dtype=dtype)
+    # interleave the groups, so that neighbouring rows are in different groups
+    key = np.array([0, 1, 0, 1, 0, 0])
+
+    result = obj.groupby(key).diff(periods)
+    expected = pd.concat([obj[key == i].diff(periods) for i in (0, 1)]).sort_index()
+    tm.assert_equal(result, expected)
+
+
+def test_group_diff_bool_values():
+    # GH#73330
+    ser = pd.Series([True, False, True, True, False], name="b")
+    result = ser.groupby([0, 0, 0, np.nan, 0]).diff()
+    expected = pd.Series([np.nan, True, True, np.nan, True], name="b", dtype=object)
+    tm.assert_series_equal(result, expected)
+    # assert_series_equal considers True and 1 equal
+    assert [type(x) for x in result] == [float, bool, bool, float, bool]
+
+
+def test_group_diff_bool_mixed_frame():
+    # GH#73330 only the boolean columns use xor
+    df = pd.DataFrame(
+        {
+            "a": [True, False, True],
+            "b": [1, 5, 3],
+            "c": pd.array([True, None, False], dtype="boolean"),
+            "d": np.array([1, 5, 3], dtype="int8"),
+            "e": pd.date_range("2020-01-01", periods=3),
+            "f": [np.inf, np.inf, 1.0],
+        }
+    )
+    # duplicate labels
+    df.columns = ["a", "b", "a", "b", "c", "d"]
+    result = df.groupby([0, 0, 0]).diff()
+    expected = df.diff()
+    tm.assert_frame_equal(result, expected)
 
 
 def test_group_diff_object_raises(object_dtype):

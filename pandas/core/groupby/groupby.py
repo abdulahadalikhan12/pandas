@@ -22,6 +22,7 @@ from functools import (
     partial,
     wraps,
 )
+import operator
 from typing import (
     TYPE_CHECKING,
     Concatenate,
@@ -127,6 +128,10 @@ from pandas.core.indexes.api import (
     default_index,
 )
 from pandas.core.internals.blocks import ensure_block_shape
+from pandas.core.ops.array_ops import (
+    arithmetic_op,
+    logical_op,
+)
 from pandas.core.series import Series
 from pandas.core.sorting import get_group_index_sorter
 from pandas.core.util.numba_ import (
@@ -5475,6 +5480,11 @@ class GroupBy(BaseGroupBy[NDFrameT]):
         Series.diff : Apply function diff to a Series.
         DataFrame.diff : Apply function diff to each row or column of a DataFrame.
 
+        Notes
+        -----
+        As in :meth:`Series.diff`, boolean dtypes use :meth:`operator.xor` rather
+        than :meth:`operator.sub`.
+
         Examples
         --------
         For SeriesGroupBy:
@@ -5544,7 +5554,17 @@ class GroupBy(BaseGroupBy[NDFrameT]):
             if to_coerce:
                 shifted = shifted.astype(dict.fromkeys(to_coerce, "float32"))
 
-        return obj - shifted
+        dtypes = [obj.dtype] if obj.ndim == 1 else obj.dtypes
+        if not any(is_bool_dtype(dtype) for dtype in dtypes):
+            return obj - shifted
+
+        with np.errstate(all="ignore"):
+            if obj.ndim == 1:
+                values = _diff_op(obj._values, shifted._values)
+                return obj._construct_result(values, name=obj.name, other=shifted)
+            mgr = obj._mgr.operate_blockwise(shifted._mgr, _diff_op)
+        result = obj._constructor_from_mgr(mgr, axes=mgr.axes)
+        return obj._construct_result(result, other=shifted)
 
     @final
     def pct_change(
@@ -6102,3 +6122,20 @@ def _insert_quantile_level(idx: Index, qs: npt.NDArray[np.float64]) -> MultiInde
         mi = MultiIndex(levels=levels, codes=codes, names=[idx.name, None])
 
     return mi
+
+
+def _diff_op(left: ArrayLike, right: ArrayLike) -> ArrayLike:
+    """
+    Subtract ``right`` from ``left``, or xor them if ``left`` is boolean.
+
+    This matches the operation used by ``algorithms.diff``.
+    """
+    if not is_bool_dtype(left.dtype):
+        return arithmetic_op(left, right, operator.sub)
+
+    result = logical_op(left, right, operator.xor)
+    if isinstance(result, np.ndarray):
+        # logical_op treats missing values as False
+        result = result.astype(object)
+        result[isna(right)] = np.nan
+    return result
